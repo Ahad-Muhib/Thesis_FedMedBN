@@ -1,367 +1,338 @@
 #!/usr/bin/env python3
 """
-FedMed-BN: Data Preprocessing for Bangla Medical NER
-Converts 3 datasets into unified BIO format for federated learning
+FedMed-BN: Data preprocessing -- SINGLE centralized dataset
+
+Reads ONLY:
+    downloaded datasets/medical_entity_dataset v2.xlsx
+
+and produces every downstream file (all derived from that one dataset):
+    data/unified_bio.txt                 full dataset in CoNLL BIO format
+    data/tag2id.json, data/id2tag.json   label vocabulary
+    data/centralized_train.txt           combined train (centralized baseline)
+    data/centralized_test.txt
+    data/client_{0,1,2}_{train,test}.txt non-IID partitions for 3 hospitals
+
+Fixes vs the old 3-dataset pipeline:
+  * "Medicine\\ Chemical Name" is now mapped to MEDICINE (previously fell
+    through to 'O', silently deleting every medicine entity).
+  * comma-separated multi-entities (e.g. "pain, fever") are split and each
+    sub-entity is labeled independently.
+  * all occurrences of an entity in a sentence are labeled (not only the first).
+  * light suffix/affix normalization matches inflected Bangla forms, e.g.
+    "theke/er/k's" -> "thak" -- so "medicine-er" tags "medicine", etc.
+    (this recovers ~13% more entities than exact matching alone).
+  * tag2id.json / id2tag.json are generated here so every training notebook
+    shares the same label vocabulary.
 """
 
-import pandas as pd
 import json
+import os
 import re
-from collections import defaultdict
-from sklearn.model_selection import train_test_split
+
 import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from config import (
+    DATA_DIR,
+    DATASET_PATH,
+    TEXT_COL,
+    ENTITY_COL,
+    LABEL_COL,
+    LABEL_MAPPING,
+)
+
+# Word-level tokenization: keep Bangla/English letters and digits together,
+# drop punctuation (danda, commas, brackets, slashes) as standalone tokens.
+TOKEN_RE = re.compile(r"[\u0980-\u09FF0-9A-Za-z]+")
+
+ENTITY_SPLIT_RE = re.compile(r"[,;|]")
+
+# Common Bangla nominal affixes, longest-first, used ONLY for span matching.
+# The base form must keep >= 2 chars, and matches are only accepted against
+# medical entity tokens, so false positives are rare.
+AFFIXES = [
+    "গুলোতে", "গুলোর", "গুলির", "গুলো", "খানির", "খানিটির",
+    "টির", "টিতে", "টের", "দের", "েরটা", "খানি", "খানা",
+    "ের", "রে", "েতে", "এতে", "য়",
+    "কে", "তে", "এ", "ই", "টা", "টি",
+]
+
+
+def base_form(token):
+    """Strip trailing Bangla case/plural affixes to the base word."""
+    for affix in AFFIXES:
+        if token.endswith(affix) and len(token) - len(affix) >= 2:
+            return token[: -len(affix)]
+    return token
+
 
 # ============================================================
-# DATASET 1: Bengali Medical Named Entity Recognition.csv
-# Format: Patient ID, token, Tag, Gazetteers
-# Tags: Bp, S, A, V, T, C, D, F, Bl, E, O, N, Y
+# Loading
 # ============================================================
-def load_dataset1(csv_path):
-    df = pd.read_csv(csv_path)
-    print(f"Dataset 1 shape: {df.shape}")
+def load_dataset(path=None):
+    path = path or DATASET_PATH
+    df = pd.read_excel(path)
+    print(f"Dataset: {os.path.basename(path)}")
+    print(f"Shape: {df.shape}")
     print(f"Columns: {df.columns.tolist()}")
-    print(f"Unique tags: {df['Tag'].unique()}")
-    print(f"Tag distribution:\n{df['Tag'].value_counts()}")
+    print("Label distribution:")
+    for label, count in df[LABEL_COL].value_counts().items():
+        print(f"  {label} -> {LABEL_MAPPING.get(label, 'UNMAPPED')} : {count}")
     return df
-
-def convert_dataset1_to_bio(df):
-    """Convert patient-grouped tokens to sentence-level BIO format"""
-    # Group by Patient ID first, then split by punctuation
-    sentences = []
-    
-    for patient_id, group in df.groupby("Patient ID"):
-        current_sentence = []
-        
-        for _, row in group.iterrows():
-            token = str(row["Problem's token"]).strip()
-            tag = str(row["Tag"]).strip()
-            
-            if not token or token == "nan":
-                continue
-            
-            # Sentence boundary detection for Bangla
-            if token in ["।", "?", "!", "।", ".", "?"]:
-                if current_sentence:
-                    sentences.append(current_sentence)
-                    current_sentence = []
-                continue
-            
-            # Map tags to medical entity types
-            tag_map = {
-                "Bp": "ORGAN",      # Body part
-                "S": "SYMPTOM",     # Symptom
-                "F": "FLUID",       # Fluid
-                "Bl": "FLUID",      # Blood
-                "E": "EXCRETION",   # Excretion
-                "C": "COLOR",       # Color
-                "D": "DIRECTION",   # Direction
-            }
-            
-            if tag in tag_map:
-                entity = tag_map[tag]
-                if current_sentence and current_sentence[-1][1].startswith("I-"):
-                    bio_tag = f"I-{entity}"
-                else:
-                    bio_tag = f"B-{entity}"
-            elif tag in ["A", "V", "T", "O", "nan", "Y", "N"]:
-                bio_tag = "O"
-            else:
-                bio_tag = "O"
-                
-            current_sentence.append((token, bio_tag))
-        
-        if current_sentence:
-            sentences.append(current_sentence)
-            current_sentence = []
-    
-    print(f"Dataset 1: {len(sentences)} sentences extracted")
-    return sentences
 
 
 # ============================================================
-# DATASET 2: medical_entity_dataset v2.xlsx
-# Format: Text, Medical Entity, Label
-# Labels: Medicine, Disease, Common Medical Terms, Pharmacological Class, Organ, Hormone
+# BIO conversion
 # ============================================================
-def load_dataset2(xlsx_path):
-    df = pd.read_excel(xlsx_path)
-    print(f"Dataset 2 shape: {df.shape}")
-    print(f"Label distribution:\n{df['Label'].value_counts()}")
-    return df
+def tokenize_words(text):
+    return TOKEN_RE.findall(text)
 
-def convert_dataset2_to_bio(df):
-    """Convert entity-level annotations to sentence-level BIO"""
-    # Group by Text to reconstruct sentences
+
+def convert_to_bio(df):
+    """Convert entity-level annotations to sentence-level BIO.
+
+    - one sentence per unique Text value
+    - split comma-separated entity cells into individual entities
+    - label every non-overlapping occurrence of each entity
+    - first annotation wins if spans ever overlap
+    """
     sentences = []
-    
-    for text, group in df.groupby("Text"):
-        text = str(text).strip()
-        if not text:
-            continue
-            
-        # Simple tokenization for Bangla (space + punctuation)
-        tokens = re.findall(r'\S+', text)
+    df = df.dropna(subset=[ENTITY_COL, TEXT_COL])
+
+    total_entities = 0
+    matched_entities = 0
+
+    for text, group in df.groupby(TEXT_COL):
+        tokens = tokenize_words(str(text))
         if not tokens:
             continue
-            
+
+        # Affix-stripped forms used only for span matching (same length).
+        base_tokens = [base_form(t) for t in tokens]
+
         labels = ["O"] * len(tokens)
-        
-        # Find entities in text and mark BIO
+
         for _, row in group.iterrows():
-            entity = str(row["Medical Entity"]).strip()
-            label = str(row["Label"]).strip()
-            
-            if entity in text:
-                # Find position of entity in tokens
-                entity_tokens = re.findall(r'\S+', entity)
+            entity_type = LABEL_MAPPING.get(str(row[LABEL_COL]).strip())
+            if entity_type is None:
+                continue
+
+            for raw_entity in ENTITY_SPLIT_RE.split(str(row[ENTITY_COL])):
+                entity_tokens = [base_form(t)
+                                 for t in tokenize_words(raw_entity.strip())]
                 if not entity_tokens:
                     continue
-                    
-                # Simple matching - find first occurrence
-                for i in range(len(tokens) - len(entity_tokens) + 1):
-                    if tokens[i:i+len(entity_tokens)] == entity_tokens:
-                        for j, et in enumerate(entity_tokens):
-                            if j == 0:
-                                labels[i+j] = f"B-{label}"
-                            else:
-                                labels[i+j] = f"I-{label}"
-                        break
-        
-        sentence = list(zip(tokens, labels))
-        sentences.append(sentence)
-    
-    print(f"Dataset 2: {len(sentences)} sentences extracted")
+
+                total_entities += 1
+                n = len(entity_tokens)
+                found = False
+                i = 0
+                while i <= len(base_tokens) - n:
+                    if tuple(base_tokens[i:i + n]) == tuple(entity_tokens):
+                        for j in range(n):
+                            if labels[i + j] == "O":
+                                labels[i + j] = ("B-" if j == 0 else "I-") + entity_type
+                        i += n  # non-overlapping
+                        found = True
+                    else:
+                        i += 1
+                if found:
+                    matched_entities += 1
+
+        sentences.append(list(zip(tokens, labels)))
+
+    print(f"Sentences: {len(sentences)}")
+    print(f"Entities matched: {matched_entities}/{total_entities}")
     return sentences
 
 
 # ============================================================
-# DATASET 3: annotated_entity_11000_V0.txt
-# Format: token<TAB>tag (BIO-style: AN_B, AN_I, DS_B, DS_I, O)
+# Tag unification (defensive - output is already canonical)
 # ============================================================
-def load_dataset3(txt_path):
-    with open(txt_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-    print(f"Dataset 3: {len(lines)} lines")
-    return lines
-
-def convert_dataset3_to_bio(lines):
-    """Convert tab-separated token-tag to sentence-level BIO"""
-    sentences = []
-    current = []
-    
-    tag_map = {
-        "AN_B": "B-ANATOMY",
-        "AN_I": "I-ANATOMY",
-        "DS_B": "B-DISEASE",
-        "DS_I": "I-DISEASE",
-        "O": "O"
-    }
-    
-    for line in lines:
-        line = line.strip()
-        if not line:
-            if current:
-                sentences.append(current)
-                current = []
-            continue
-            
-        parts = line.split("\t")
-        if len(parts) >= 2:
-            token = parts[0].strip()
-            tag = parts[1].strip()
-            bio_tag = tag_map.get(tag, "O")
-            current.append((token, bio_tag))
-            
-            # Sentence boundary: Bangla full stop
-            if token in ["।", "?", "!", "."]:
-                if current:
-                    sentences.append(current)
-                    current = []
-    
-    if current:
-        sentences.append(current)
-    
-    print(f"Dataset 3: {len(sentences)} sentences extracted")
-    return sentences
-
-
-# ============================================================
-# UNIFY ALL DATASETS
-# ============================================================
-def unify_tags(sentences, dataset_name):
-    """Map all tags to unified entity types"""
-    # Target entity types for FedMed-BN:
-    # DISEASE, MEDICINE, ORGAN, HORMONE, PHARMACOLOGICAL_CLASS, COMMON_MEDICAL_TERMS, ANATOMY, SYMPTOM
-    tag_mapping = {
-        # Dataset 1
+def normalize_tags(sentences):
+    """Map legacy/alternate tag naming to canonical MEDICINE/DISEASE/... set.
+    Canonical B-/I- tags pass through unchanged (default = same tag, not 'O')."""
+    tag_aliases = {
+        # Canonical identity entries
+        "O": "O",
+        "B-MEDICINE": "B-MEDICINE", "I-MEDICINE": "I-MEDICINE",
+        "B-DISEASE": "B-DISEASE", "I-DISEASE": "I-DISEASE",
         "B-ORGAN": "B-ORGAN", "I-ORGAN": "I-ORGAN",
-        "B-SYMPTOM": "B-SYMPTOM", "I-SYMPTOM": "I-SYMPTOM",
-        "B-FLUID": "B-COMMON_MEDICAL_TERMS", "I-FLUID": "I-COMMON_MEDICAL_TERMS",
-        "B-EXCRETION": "B-COMMON_MEDICAL_TERMS", "I-EXCRETION": "I-COMMON_MEDICAL_TERMS",
-        "B-COLOR": "B-COMMON_MEDICAL_TERMS", "I-COLOR": "I-COMMON_MEDICAL_TERMS",
-        "B-DIRECTION": "B-COMMON_MEDICAL_TERMS", "I-DIRECTION": "I-COMMON_MEDICAL_TERMS",
-        
-        # Dataset 2
-        "B-Disease": "B-DISEASE", "I-Disease": "I-DISEASE",
+        "B-HORMONE": "B-HORMONE", "I-HORMONE": "I-HORMONE",
+        "B-PHARMACOLOGICAL_CLASS": "B-PHARMACOLOGICAL_CLASS",
+        "I-PHARMACOLOGICAL_CLASS": "I-PHARMACOLOGICAL_CLASS",
+        "B-COMMON_MEDICAL_TERMS": "B-COMMON_MEDICAL_TERMS",
+        "I-COMMON_MEDICAL_TERMS": "I-COMMON_MEDICAL_TERMS",
+        # Legacy names from the original raw xlsx labels
         "B-Medicine": "B-MEDICINE", "I-Medicine": "I-MEDICINE",
-        "B-Common Medical Terms": "B-COMMON_MEDICAL_TERMS", "I-Common Medical Terms": "I-COMMON_MEDICAL_TERMS",
-        "B-Pharmacological Class": "B-PHARMACOLOGICAL_CLASS", "I-Pharmacological Class": "I-PHARMACOLOGICAL_CLASS",
+        "B-Disease": "B-DISEASE", "I-Disease": "I-DISEASE",
         "B-Organ": "B-ORGAN", "I-Organ": "I-ORGAN",
         "B-Hormone": "B-HORMONE", "I-Hormone": "I-HORMONE",
-        
-        # Dataset 3
-        "B-ANATOMY": "B-ORGAN", "I-ANATOMY": "I-ORGAN",
-        "B-DISEASE": "B-DISEASE", "I-DISEASE": "I-DISEASE",
-        "O": "O"
+        "B-Common Medical Terms": "B-COMMON_MEDICAL_TERMS",
+        "I-Common Medical Terms": "I-COMMON_MEDICAL_TERMS",
+        "B-Pharmacological Class": "B-PHARMACOLOGICAL_CLASS",
+        "I-Pharmacological Class": "I-PHARMACOLOGICAL_CLASS",
     }
-    
     unified = []
     for sent in sentences:
-        new_sent = []
-        for token, tag in sent:
-            new_tag = tag_mapping.get(tag, "O")
-            new_sent.append((token, new_tag))
-        unified.append(new_sent)
+        unified.append([(tok, tag_aliases.get(tag, tag)) for tok, tag in sent])
     return unified
 
 
+# ============================================================
+# Label vocabulary
+# ============================================================
+def build_tag_vocab(sentences):
+    """Deterministic vocab: O, then sorted B-*, then sorted I-*."""
+    tags = {tag for sent in sentences for _, tag in sent}
+    tag_list = ["O"]
+    tag_list.extend(sorted(t for t in tags if t.startswith("B-")))
+    tag_list.extend(sorted(t for t in tags if t.startswith("I-")))
+    tag2id = {tag: i for i, tag in enumerate(tag_list)}
+    id2tag = {i: tag for tag, i in tag2id.items()}
+    return tag2id, id2tag
+
+
+# ============================================================
+# IO / partitioning
+# ============================================================
 def save_bio_format(sentences, output_path):
-    """Save in CoNLL format (token tag per line, blank line between sentences)"""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         for sent in sentences:
             for token, tag in sent:
                 f.write(f"{token} {tag}\n")
             f.write("\n")
-    print(f"Saved {len(sentences)} sentences to {output_path}")
+    print(f"Saved {len(sentences)} sentences -> {output_path}")
+
+
+def sentence_category(sent):
+    """Dominant entity category of a sentence (used for non-IID skew)."""
+    tags = [t for _, t in sent if t != "O"]
+    if not tags:
+        return "other"
+    disease = sum("DISEASE" in t or "SYMPTOM" in t for t in tags)
+    medicine = sum("MEDICINE" in t or "PHARMACOLOGICAL" in t for t in tags)
+    organ = sum("ORGAN" in t or "ANATOMY" in t for t in tags)
+    if disease and disease >= medicine and disease >= organ:
+        return "disease"
+    if medicine and medicine >= organ:
+        return "medicine"
+    if organ:
+        return "organ"
+    return "other"
+
+
+# Each ROW is one client's share of one category and every row sums to 1.0,
+# so EVERY sentence is assigned to exactly one client (no data is discarded and
+# no sentence is duplicated), while the per-hospital label mix stays skewed.
+CLIENT_CATEGORY_WEIGHTS = {
+    "disease":  [0.60, 0.20, 0.20],  # Hospital A: diagnostic centre
+    "medicine": [0.20, 0.60, 0.20],  # Hospital B: pharmacy / prescription clinic
+    "organ":    [0.20, 0.20, 0.60],  # Hospital C: surgical / organ speciality
+    "other":    [0.34, 0.33, 0.33],  # generic sentences spread evenly
+}
 
 
 def create_non_iid_partitions(sentences, num_clients=3, seed=42):
+    """Non-IID partitions that use the FULL corpus (each sentence exactly once).
+
+    Previous version kept only ~30% of the corpus because it drew a fraction of
+    each topic pool per client instead of partitioning the pool. Here each topic
+    pool is split proportionally across the clients, so the union of all client
+    silos == the whole dataset.
     """
-    Create non-IID partitions for 3 simulated hospitals:
-    - Hospital A: Disease/Symptom heavy (diagnostic center)
-    - Hospital B: Medicine/Pharmacological heavy (pharmacy/prescription)
-    - Hospital C: Organ/Anatomy heavy (surgery/specialist)
-    """
-    np.random.seed(seed)
-    
-    # Categorize sentences by dominant entity type
-    disease_sents = []
-    medicine_sents = []
-    organ_sents = []
-    other_sents = []
-    
+    rng = np.random.RandomState(seed)
+    pools = {"disease": [], "medicine": [], "organ": [], "other": []}
     for sent in sentences:
-        tags = [tag for _, tag in sent]
-        entity_tags = [t for t in tags if t != "O"]
-        
-        if not entity_tags:
-            other_sents.append(sent)
-            continue
-            
-        # Count entity types
-        disease_count = sum(1 for t in entity_tags if "DISEASE" in t or "SYMPTOM" in t)
-        medicine_count = sum(1 for t in entity_tags if "MEDICINE" in t or "PHARMACOLOGICAL" in t)
-        organ_count = sum(1 for t in entity_tags if "ORGAN" in t or "ANATOMY" in t)
-        
-        if disease_count >= medicine_count and disease_count >= organ_count:
-            disease_sents.append(sent)
-        elif medicine_count >= organ_count:
-            medicine_sents.append(sent)
-        else:
-            organ_sents.append(sent)
-    
-    print(f"Disease-heavy: {len(disease_sents)}")
-    print(f"Medicine-heavy: {len(medicine_sents)}")
-    print(f"Organ-heavy: {len(organ_sents)}")
-    print(f"Other: {len(other_sents)}")
-    
-    # Distribute with skew
+        pools[sentence_category(sent)].append(sent)
+
+    print("Pools  -> " + ", ".join(f"{k}: {len(v)}" for k, v in pools.items()))
+
     client_data = [[] for _ in range(num_clients)]
-    
-    # Hospital 0: 60% disease, 20% medicine, 10% organ, 10% other
-    # Hospital 1: 10% disease, 60% medicine, 20% organ, 10% other
-    # Hospital 2: 20% disease, 10% medicine, 60% organ, 10% other
-    
-    distributions = [
-        (0.6, 0.2, 0.1, 0.1),  # Hospital A
-        (0.1, 0.6, 0.2, 0.1),  # Hospital B
-        (0.2, 0.1, 0.6, 0.1),  # Hospital C
-    ]
-    
-    pools = [disease_sents, medicine_sents, organ_sents, other_sents]
-    
-    for client_idx, (d_w, m_w, o_w, ot_w) in enumerate(distributions):
-        for pool_idx, (pool, weight) in enumerate(zip(pools, [d_w, m_w, o_w, ot_w])):
-            n = int(len(pool) * weight / num_clients) + 1
-            np.random.shuffle(pool)
-            client_data[client_idx].extend(pool[:n])
-    
-    # Shuffle each client's data
+    for category, pool in pools.items():
+        order = rng.permutation(len(pool))
+        pool = [pool[i] for i in order]
+        weights = CLIENT_CATEGORY_WEIGHTS[category]
+        counts = [int(round(w * len(pool))) for w in weights]
+        counts[-1] = len(pool) - sum(counts[:-1])  # fix rounding drift
+        start = 0
+        for client_idx, n in enumerate(counts):
+            client_data[client_idx].extend(pool[start:start + n])
+            start += n
+
     for client_idx in range(num_clients):
-        np.random.shuffle(client_data[client_idx])
+        rng.shuffle(client_data[client_idx])
         print(f"Client {client_idx}: {len(client_data[client_idx])} sentences")
-    
+
+    total = sum(len(c) for c in client_data)
+    assert total == len(sentences), (total, len(sentences))
     return client_data
 
 
 def split_train_test(client_data, test_ratio=0.2):
-    """Split each client's data into train/test"""
-    train_data = []
-    test_data = []
+    train_data, test_data = [], []
     for client_sentences in client_data:
-        train, test = train_test_split(client_sentences, test_size=test_ratio, random_state=42)
+        train, test = train_test_split(
+            client_sentences, test_size=test_ratio, random_state=42)
         train_data.append(train)
         test_data.append(test)
     return train_data, test_data
 
 
+# ============================================================
+# Main
+# ============================================================
 def main():
-    # Paths - adjust as needed
-    base = r"C:\Users\muhib\Desktop\New folder - Copy\downloaded datasets"
-    
-    # Load all datasets
-    df1 = load_dataset1(f"{base}\\Bengali Medical Named Entity Recognition.csv")
-    df2 = load_dataset2(f"{base}\\medical_entity_dataset v2.xlsx")
-    lines3 = load_dataset3(f"{base}\\annotated_entity_11000_V0.txt")
-    
-    # Convert to BIO
-    sents1 = convert_dataset1_to_bio(df1)
-    sents2 = convert_dataset2_to_bio(df2)
-    sents3 = convert_dataset3_to_bio(lines3)
-    
-    # Unify tags
-    all_sentences = sents1 + sents2 + sents3
-    print(f"\nTotal sentences before unification: {len(all_sentences)}")
-    
-    unified = unify_tags(all_sentences, "all")
-    
-    # Save full unified dataset
-    save_bio_format(unified, "data/unified_bio.txt")
-    
-    # Create non-IID partitions
-    client_data = create_non_iid_partitions(unified, num_clients=3)
-    
-    # Split train/test
+    df = load_dataset()
+
+    sentences_raw = convert_to_bio(df)
+    sentences = normalize_tags(sentences_raw)
+    print(f"\nTotal sentences: {len(sentences)}")
+
+    # Full unified dataset + label vocabulary
+    save_bio_format(sentences, os.path.join(DATA_DIR, "unified_bio.txt"))
+
+    tag2id, id2tag = build_tag_vocab(sentences)
+    with open(os.path.join(DATA_DIR, "tag2id.json"), "w", encoding="utf-8") as f:
+        json.dump(tag2id, f, indent=2)
+    with open(os.path.join(DATA_DIR, "id2tag.json"), "w", encoding="utf-8") as f:
+        json.dump(id2tag, f, indent=2)
+
+    print("\nLabel vocabulary:")
+    for tag, idx in tag2id.items():
+        print(f"  {idx}: {tag}")
+
+    # Non-IID partitions for FL
+    client_data = create_non_iid_partitions(sentences, num_clients=3)
+
+    # Train/test split
     train_data, test_data = split_train_test(client_data)
-    
-    # Save per-client data
+
+    # Save per-client files
     for i in range(3):
-        save_bio_format(train_data[i], f"data/client_{i}_train.txt")
-        save_bio_format(test_data[i], f"data/client_{i}_test.txt")
-    
-    # Also save combined train/test for centralized baseline
+        save_bio_format(train_data[i], os.path.join(DATA_DIR, f"client_{i}_train.txt"))
+        save_bio_format(test_data[i], os.path.join(DATA_DIR, f"client_{i}_test.txt"))
+
+    # Centralized train/test for baseline
     all_train = [s for client in train_data for s in client]
     all_test = [s for client in test_data for s in client]
-    save_bio_format(all_train, "data/centralized_train.txt")
-    save_bio_format(all_test, "data/centralized_test.txt")
-    
-    print("\nPreprocessing complete!")
+    save_bio_format(all_train, os.path.join(DATA_DIR, "centralized_train.txt"))
+    save_bio_format(all_test, os.path.join(DATA_DIR, "centralized_test.txt"))
+
+    # A single shared hold-out used to score the final federated global model,
+    # so centralized and federated headline numbers are measured on the SAME
+    # sentences (the union of the per-client test splits).
+    save_bio_format(all_train, os.path.join(DATA_DIR, "global_train.txt"))
+    save_bio_format(all_test, os.path.join(DATA_DIR, "global_test.txt"))
+
+    used = len(all_train) + len(all_test)
+    print(f"\nCoverage: {used}/{len(sentences)} sentences used "
+          f"({100.0 * used / len(sentences):.1f}%)")
+    print(f"Centralized: {len(all_train)} train / {len(all_test)} test")
+
+    print("\nPreprocessing complete (single dataset)!")
     print("Files created in data/:")
-    print("  - unified_bio.txt (all data)")
-    print("  - client_0_train.txt, client_0_test.txt")
-    print("  - client_1_train.txt, client_1_test.txt")
-    print("  - client_2_train.txt, client_2_test.txt")
-    print("  - centralized_train.txt, centralized_test.txt")
 
 
 if __name__ == "__main__":

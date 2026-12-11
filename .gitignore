@@ -1,0 +1,18 @@
+/data/
+/downloaded datasets/
+/models/
+/results/*
+!/results/v4_audit/
+/results/v4_audit/*
+!/results/v4_audit/*.py
+/.venv*/
+/tmp/
+/defence/*
+!/defence/FedMed_BN_Colab.ipynb
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+*.xlsx
+*.zip
+*.pdf
+.env

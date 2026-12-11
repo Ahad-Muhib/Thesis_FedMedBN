@@ -1,0 +1,29 @@
+# FedMed-BN requirements
+#
+# IMPORTANT: transformers MUST stay on 4.x.
+# In transformers v5 the MT5ForTokenClassification weights are re-keyed with a
+# `transformer.` prefix, so nothing matches the google/mt5-small checkpoint and
+# mT5 loads as pure random initialisation (no error is raised).
+# Verified working set: Python 3.13, transformers 4.57.6, torch 2.14.1+cpu.
+
+torch>=2.2,<3
+transformers>=4.40,<5
+sentencepiece==0.2.1
+tiktoken
+
+# Federated learning: the [simulation] extra pulls in Ray, which
+# flwr.simulation.start_simulation needs. Plain `flwr` is not enough.
+flwr[simulation]>=1.9
+ray
+
+# Differential privacy (gradient clipping + Gaussian noise)
+opacus>=1.4
+
+# Metrics / data
+seqeval
+numpy
+pandas
+openpyxl
+scikit-learn
+matplotlib
+tqdm
